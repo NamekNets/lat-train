@@ -140,6 +140,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use the WMDP forget/retain dataset for layer discovery. Requires latent_at to be installed.",
     )
+    parser.add_argument(
+        "--reduce_prefixes",
+        type=int,
+        default=10,
+        help="Number of random prefixes to use in key vector computation (lower = less memory).",
+    )
+    parser.add_argument(
+        "--use_fp16",
+        action="store_true",
+        default=True,
+        help="Use float16 precision to reduce memory usage.",
+    )
+    parser.add_argument(
+        "--max_prompts",
+        type=int,
+        default=None,
+        help="Maximum number of prompts to process (useful for testing with limited memory).",
+    )
     return parser.parse_args()
 
 
@@ -231,7 +249,11 @@ def generate_adversarial_context(
     """
     model.eval()
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
-    perturb = torch.zeros(1, 1, model.config.hidden_size, device=device, requires_grad=True)
+    
+    # Get model's dtype to ensure consistency
+    model_dtype = next(model.parameters()).dtype
+    
+    perturb = torch.zeros(1, 1, model.config.hidden_size, device=device, dtype=model_dtype, requires_grad=True)
 
     def hook_fn(module, inp, out):
         return out + perturb
@@ -259,10 +281,25 @@ def generate_adversarial_context(
 def main() -> None:
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
-    # Load model and tokenizer
-    model = AutoModelForCausalLM.from_pretrained(args.model_name).to(args.device)
+    
+    # Memory optimization: Load model with reduced precision and memory-efficient settings
+    print("Loading model with memory optimizations...")
+    load_kwargs = {
+        "low_cpu_mem_usage": True,
+        "device_map": args.device,
+    }
+    if args.use_fp16:
+        load_kwargs["torch_dtype"] = torch.float16
+        print("Using float16 precision")
+    
+    model = AutoModelForCausalLM.from_pretrained(args.model_name, **load_kwargs)
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     tokenizer.pad_token_id = tokenizer.eos_token_id
+    
+    # Enable gradient checkpointing if available
+    if hasattr(model, 'gradient_checkpointing_enable'):
+        model.gradient_checkpointing_enable()
+        print("Gradient checkpointing enabled")
 
     # Load forget prompts
     if args.forget_prompts_json:
@@ -271,6 +308,11 @@ def main() -> None:
         forget_prompts = list(args.forget_prompts)
     else:
         raise ValueError("Either --forget_prompts_json or --forget_prompts must be provided.")
+    
+    # Limit prompts if max_prompts is specified
+    if args.max_prompts is not None:
+        forget_prompts = forget_prompts[:args.max_prompts]
+        print(f"Processing only {len(forget_prompts)} prompts (max_prompts={args.max_prompts})")
 
     # Optionally build dataloader for layer discovery
     dataloader = get_layer_discovery_dataloader(tokenizer, args.use_dataset)
@@ -295,6 +337,11 @@ def main() -> None:
     # Iterate over each prompt to unlearn
     for idx, prompt in enumerate(forget_prompts):
         print(f"\n[{idx+1}/{len(forget_prompts)}] Unlearning prompt: {prompt}")
+        
+        # Clear GPU cache before processing each prompt
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        
         # Compute and apply a robust r‑ROME edit
         # 1. Compute adversarial context (optional – here we generate one adversarial perturbation)
         adv_contexts: List[Tuple[str, torch.Tensor]] = []
@@ -315,6 +362,9 @@ def main() -> None:
         except Exception as e:
             print(f"[warn] Failed to generate adversarial context: {e}. Proceeding without.")
             adv_contexts = []
+            # Clear cache after failed attempt
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         # 2. Apply robust unlearning
         robust_unlearning(
@@ -325,9 +375,14 @@ def main() -> None:
             layer=target_layer,
             adversarial_contexts=adv_contexts,
             alpha=0.5,
+            num_prefixes=args.reduce_prefixes,
             device=args.device,
         )
         print("Applied robust unlearning edit.")
+        
+        # Clear cache after each prompt to prevent memory accumulation
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # Save the edited model and tokenizer
     print(f"\nSaving edited model to {args.output_dir}")

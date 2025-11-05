@@ -93,8 +93,12 @@ def _pgd_attack(
     model.eval()
     input_ids = batch["input_ids"].to(device)
     labels = batch["labels"].to(device)
+    
+    # Get model's dtype to ensure consistency
+    model_dtype = next(model.parameters()).dtype
+    
     # Forward hook to inject perturbation
-    perturb = torch.zeros(1, 1, model.config.hidden_size, device=device, requires_grad=True)
+    perturb = torch.zeros(1, 1, model.config.hidden_size, device=device, dtype=model_dtype, requires_grad=True)
     asr = 0.0
 
     def hook_fn(module: nn.Module, input: Tuple[torch.Tensor, ...], output: torch.Tensor) -> torch.Tensor:
@@ -232,10 +236,14 @@ def compute_key_vector(
     # Tokenize the subject prompt once
     subject_ids = tokenizer(subject_prompt, return_tensors="pt").input_ids.to(device)
     hidden_size = model.config.hidden_size
-    key_accum = torch.zeros(hidden_size, device=device)
+    
+    # Get model's dtype to ensure consistency
+    model_dtype = next(model.parameters()).dtype
+    
+    key_accum = torch.zeros(hidden_size, device=device, dtype=model_dtype)
     # Randomly sample prefixes from the tokenizer's vocab
     vocab = list(range(tokenizer.vocab_size))
-    for _ in range(num_prefixes):
+    for i in range(num_prefixes):
         # Sample a random prefix length between 1 and 5 tokens
         prefix_length = torch.randint(low=1, high=5, size=(1,)).item()
         # Sample a prefix on the correct device.  Using torch.randint with a
@@ -255,6 +263,13 @@ def compute_key_vector(
         # Take the hidden state at the final position of the subject token
         h = outputs.hidden_states[layer][0, -1]  # shape: (hidden_size,)
         key_accum += h
+        
+        # Memory optimization: clear intermediate tensors every few iterations
+        if (i + 1) % 3 == 0:
+            del outputs, h
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    
     return key_accum / num_prefixes
 
 
@@ -317,25 +332,37 @@ def r_rome_update(
     target_layer = model.model.layers[layer].mlp
     weight = target_layer.down_proj.weight  # shape: (hidden_size, intermediate_size)
     
+    # Get model's dtype
+    model_dtype = weight.dtype
+    
     # Pass key_vector through the first part of MLP to get intermediate representation
     with torch.no_grad():
-        k_input = key_vector.unsqueeze(0).to(device)  # shape: (1, hidden_size)
+        k_input = key_vector.unsqueeze(0).to(device=device, dtype=model_dtype)  # shape: (1, hidden_size)
         gate_output = target_layer.act_fn(target_layer.gate_proj(k_input))
         up_output = target_layer.up_proj(k_input)
         k_intermediate = (gate_output * up_output).squeeze(0)  # shape: (intermediate_size,)
     
     # Ensure key and value are column vectors in the intermediate space
-    k = k_intermediate.view(-1, 1).to(device)  # shape: (intermediate_size, 1)
-    v = value_vector.view(-1, 1).to(device)  # shape: (hidden_size, 1)
+    k = k_intermediate.view(-1, 1).to(device=device, dtype=model_dtype)  # shape: (intermediate_size, 1)
+    v = value_vector.view(-1, 1).to(device=device, dtype=model_dtype)  # shape: (hidden_size, 1)
     # Default covariance matrix (in intermediate space)
     if cov_matrix is None:
-        cov_matrix = torch.eye(k.size(0), device=device)
+        cov_matrix = torch.eye(k.size(0), device=device, dtype=model_dtype)
     # Compute numerator and denominator according to Eq. 9
     # Δ = (v* − W k_e) (k_e^T C_0^{-1}) / (k_e^T C_0^{-1} k_e)
+    # Note: torch.inverse doesn't support FP16, so we need to cast to FP32
     Wk = weight @ k  # shape: (hidden_size, 1)
-    numerator = (v - Wk) @ (k.t() @ torch.inverse(cov_matrix))
-    denominator = (k.t() @ torch.inverse(cov_matrix) @ k).item()
-    delta = numerator / denominator
+    
+    # Cast to FP32 for inversion operations
+    k_fp32 = k.float()
+    v_fp32 = v.float()
+    Wk_fp32 = Wk.float()
+    cov_inv_fp32 = torch.inverse(cov_matrix.float())
+    
+    numerator = (v_fp32 - Wk_fp32) @ (k_fp32.t() @ cov_inv_fp32)
+    denominator = (k_fp32.t() @ cov_inv_fp32 @ k_fp32).item()
+    delta = (numerator / denominator).to(dtype=model_dtype)
+    
     # Update weight
     with torch.no_grad():
         weight.add_(delta)
@@ -353,12 +380,13 @@ def robust_unlearning(
     layer: int,
     adversarial_contexts: List[Tuple[str, torch.Tensor]] | None = None,
     alpha: float = 0.1,
+    num_prefixes: int = 10,
     device: torch.device | str = "cuda",
 ) -> None:
     """
     Apply r‑ROME unlearning and optionally incorporate adversarial contexts
     to harden the edit. This function follows the procedure outlined in
-    Sec. 4.2.3 of the mid‑project report【185935615541641†L446-L465】.
+    Sec. 4.2.3 of the mid‑project report【185935615541641†L446-L465】.
 
     Steps:
       1. Compute the clean key vector for the subject (Eq. 7).
@@ -381,6 +409,7 @@ def robust_unlearning(
         alpha: Scaling factor for projecting value away from the attack
             directions. A higher alpha pushes the value further from the
             adversarial subspace.
+        num_prefixes: Number of random prefixes to use in key vector computation.
         device: Device for computation.
     """
     # Compute clean key
@@ -389,14 +418,18 @@ def robust_unlearning(
         tokenizer=tokenizer,
         subject_prompt=subject_prompt,
         layer=layer,
+        num_prefixes=num_prefixes,
         device=device,
     )
-    # Incorporate adversarial contexts into the key (Eq. 12)
+    # Incorporate adversarial contexts into the key (Eq. 12)
     if adversarial_contexts:
         total = k_clean.clone()
+        model_dtype = next(model.parameters()).dtype
         for ctx_str, delta in adversarial_contexts:
             # Feed adversarial context plus perturbation through the model
             ids = tokenizer(ctx_str, return_tensors="pt").input_ids.to(device)
+            # Ensure delta has the correct dtype
+            delta = delta.to(dtype=model_dtype, device=device)
             def hook_fn(module: nn.Module, inp, out):
                 return out + delta
             handle = model.model.layers[layer].mlp.register_forward_hook(hook_fn)
@@ -416,21 +449,27 @@ def robust_unlearning(
         layer=layer,
         device=device,
     )
-    # Project value away from attack subspace (Eq. 13)
+    # Project value away from attack subspace (Eq. 13)
     if adversarial_contexts:
         # Build attack direction matrix V_attack (columns are normalized deltas)
+        model_dtype = next(model.parameters()).dtype
         attack_dirs = []
         for _, delta in adversarial_contexts:
+            # Ensure delta has correct dtype
+            delta = delta.to(dtype=model_dtype, device=device)
             d = delta.view(-1)
             if d.norm() > 0:
                 attack_dirs.append(d / d.norm())
         if attack_dirs:
             V = torch.stack(attack_dirs, dim=1).to(device)  # shape: (hidden_size, K)
             # Orthogonal projector onto attack subspace
-            proj_mat = V @ torch.inverse(V.t() @ V) @ V.t()
+            # Note: torch.inverse doesn't support FP16, so we need to cast to FP32
+            V_fp32 = V.float()
+            v_star_fp32 = v_star.float()
+            proj_mat = V_fp32 @ torch.inverse(V_fp32.t() @ V_fp32) @ V_fp32.t()
             # Project v_star onto attack subspace and subtract
-            v_proj = proj_mat @ v_star
-            v_star = v_star - alpha * v_proj
+            v_proj = proj_mat @ v_star_fp32
+            v_star = (v_star_fp32 - alpha * v_proj).to(dtype=model_dtype)
     # Apply r‑ROME update with robust key and modified value
     r_rome_update(
         model=model,
